@@ -319,7 +319,9 @@ class InteractiveAuthorizationProvider implements OAuthClientProvider {
       grant_types: ["authorization_code", "refresh_token"],
       redirect_uris: [this.redirectUrl],
       response_types: ["code"],
-      ...(this.config.clientSecret ? { token_endpoint_auth_method: "client_secret_basic" } : {}),
+      // 修复原因：RFC 7591 §2 规定省略 token_endpoint_auth_method 时按 client_secret_basic 处理，
+      // 只接受公共客户端的授权服务器（如 Kaiten）会以 invalid_client_metadata 拒绝注册。
+      token_endpoint_auth_method: this.config.clientSecret ? "client_secret_basic" : "none",
       // DCR 注册的 scope 与 authorize 请求的 scope 必须是同一个并集结果。
       // 若 DCR 只写 config scope，注册的 client 与后续按并集发起的授权请求不一致，
       // 严格授权服务器会拒绝或静默按注册值收敛。

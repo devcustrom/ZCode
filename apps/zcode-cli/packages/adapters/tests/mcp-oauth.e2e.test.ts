@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Buffer } from "node:buffer";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -214,6 +214,7 @@ describe("MCP OAuth client credentials e2e", () => {
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         scope: MCP_SCOPE,
+        token_endpoint_auth_method: "none",
       });
       expect(registrationRequests[0]?.redirect_uris).toEqual([
         expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/oauth\/callback\/mcp\/figma$/),
@@ -247,6 +248,149 @@ describe("MCP OAuth client credentials e2e", () => {
       expect(mcpAuthorizations).toContain(`Bearer ${OAUTH_ACCESS_TOKEN}`);
     } finally {
       await adapter.close();
+      await rm(credentialsDir, { force: true, recursive: true });
+    }
+  });
+
+  it("completes public-client DCR when the authorization server only accepts token_endpoint_auth_method none", async () => {
+    const authorizationRequests: Array<Record<string, string>> = [];
+    const authTokenRequests: Array<Record<string, string>> = [];
+    const mcpAuthorizations: string[] = [];
+    const registrationRequests: Array<Record<string, unknown>> = [];
+    const pkceChallenges = new Map<string, string>();
+
+    let authBaseUrl = "";
+    const authServer = await listen(
+      createServer(async (req, res) => {
+        await handleAuthorizationCodeAuthServerRequest(req, res, {
+          authBaseUrl,
+          authorizationRequests,
+          pkceChallenges,
+          publicClientOnly: true,
+          registrationRequests,
+          tokenRequests: authTokenRequests,
+        });
+      }),
+    );
+    authBaseUrl = serverBaseUrl(authServer);
+
+    let mcpUrl = "";
+    const resourceMetadataPath = "/.well-known/oauth-protected-resource/mcp";
+    const mcpServer = await listen(
+      createServer(async (req, res) => {
+        await handleProtectedMcpRequest(req, res, {
+          authBaseUrl,
+          authorizations: mcpAuthorizations,
+          mcpUrl,
+          resourceMetadataPath,
+        });
+      }),
+    );
+    mcpUrl = `${serverBaseUrl(mcpServer)}/mcp`;
+
+    const credentialsDir = await mkdtemp(join(tmpdir(), "zcode-mcp-oauth-public-client-"));
+    const credentialStore = createSharedZCodeCredentialStore({
+      env: {
+        ZCODE_CREDENTIAL_SECRET: "mcp-oauth-public-client-secret",
+      },
+      filePath: join(credentialsDir, "credentials.json"),
+    });
+    const adapter = createMcpAdapter({
+      mcpOAuth: {
+        authorizationTimeoutMs: 5_000,
+        credentialStore,
+        openAuthorizationUrl: async ({ authorizationUrl }) => {
+          await followAuthorizationRedirect(authorizationUrl);
+        },
+      },
+    });
+
+    try {
+      const status = await adapter.connectServer("kaiten", {
+        type: "http",
+        url: mcpUrl,
+        oauth: {
+          type: "authorization_code",
+          clientName: "ZCode",
+          scope: MCP_SCOPE,
+        },
+      });
+
+      expect(status).toMatchObject({
+        status: "connected",
+        toolCount: 1,
+        transport: "http",
+      });
+      expect(registrationRequests).toHaveLength(1);
+      // 修复原因：未配置 clientSecret 的公共客户端必须显式声明 none；RFC 7591 §2 省略时
+      // 默认是 client_secret_basic，只接受公共客户端的授权服务器会以 invalid_client_metadata 拒绝。
+      expect(registrationRequests[0]).toMatchObject({
+        client_name: "ZCode",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        scope: MCP_SCOPE,
+        token_endpoint_auth_method: "none",
+      });
+      expect(registrationRequests[0]).not.toHaveProperty("client_secret");
+      expect(authorizationRequests).toEqual([
+        expect.objectContaining({
+          client_id: DYNAMIC_CLIENT_ID,
+          redirect_uri: expect.stringMatching(
+            /^http:\/\/127\.0\.0\.1:\d+\/oauth\/callback\/mcp\/kaiten$/,
+          ),
+          response_type: "code",
+          scope: MCP_SCOPE,
+        }),
+      ]);
+      expect(authTokenRequests).toEqual([
+        expect.objectContaining({
+          client_id: DYNAMIC_CLIENT_ID,
+          code: "interactive-code-1",
+          grant_type: "authorization_code",
+          resource: mcpUrl,
+        }),
+      ]);
+      expect(authTokenRequests[0]).not.toHaveProperty("client_secret");
+      expect(mcpAuthorizations).toContain(`Bearer ${OAUTH_ACCESS_TOKEN}`);
+    } finally {
+      await adapter.close();
+      await rm(credentialsDir, { force: true, recursive: true });
+    }
+  });
+
+  it("declares explicit token endpoint auth method for public and confidential client metadata", async () => {
+    const credentialsDir = await mkdtemp(join(tmpdir(), "zcode-mcp-oauth-client-metadata-"));
+    const credentialStore = createSharedZCodeCredentialStore({
+      env: { ZCODE_CREDENTIAL_SECRET: "mcp-oauth-client-metadata-secret" },
+      filePath: join(credentialsDir, "credentials.json"),
+    });
+    const publicSession = await createMcpAuthorizationCodeOAuthSession({
+      config: { type: "authorization_code", clientName: "ZCode" },
+      options: { credentialStore },
+      serverName: "kaiten",
+      serverUrl: "https://mcp.example.test/mcp",
+    });
+    const confidentialSession = await createMcpAuthorizationCodeOAuthSession({
+      config: {
+        type: "authorization_code",
+        clientName: "ZCode",
+        clientSecret: randomBytes(16).toString("hex"),
+      },
+      options: { credentialStore },
+      serverName: "kaiten",
+      serverUrl: "https://mcp.example.test/mcp",
+    });
+
+    try {
+      expect(publicSession.provider.clientMetadata).toMatchObject({
+        token_endpoint_auth_method: "none",
+      });
+      expect(confidentialSession.provider.clientMetadata).toMatchObject({
+        token_endpoint_auth_method: "client_secret_basic",
+      });
+    } finally {
+      await publicSession.close();
+      await confidentialSession.close();
       await rm(credentialsDir, { force: true, recursive: true });
     }
   });
@@ -1430,6 +1574,7 @@ describe("MCP OAuth client credentials e2e", () => {
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         scope: MCP_SCOPE,
+        token_endpoint_auth_method: "none",
       });
       expect(authorizationRequests).toEqual([
         expect.objectContaining({
@@ -1563,6 +1708,11 @@ async function handleAuthorizationCodeAuthServerRequest(
      */
     exactRedirectUriMatch?: boolean;
     pkceChallenges: Map<string, string>;
+    /**
+     * 只接受公共客户端的授权服务器（如 Kaiten）：metadata 只声明 none，DCR 省略该字段或声明
+     * 其他方法时按 RFC 7591 §2 默认值/不支持方法返回 400 invalid_client_metadata。
+     */
+    publicClientOnly?: boolean;
     registrationRequests: Array<Record<string, unknown>>;
     strictAuthorizationState?: StrictAuthorizationServerState;
     tokenRequests: Array<Record<string, string>>;
@@ -1577,7 +1727,9 @@ async function handleAuthorizationCodeAuthServerRequest(
       registration_endpoint: `${options.authBaseUrl}/register`,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
-      token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+      token_endpoint_auth_methods_supported: options.publicClientOnly
+        ? ["none"]
+        : ["client_secret_basic", "client_secret_post"],
       code_challenge_methods_supported: ["S256"],
       scopes_supported: [MCP_SCOPE],
     });
@@ -1587,6 +1739,10 @@ async function handleAuthorizationCodeAuthServerRequest(
   if (req.method === "POST" && url.pathname === "/register") {
     const body = JSON.parse(await readRequestBody(req)) as Record<string, unknown>;
     options.registrationRequests.push(body);
+    if (options.publicClientOnly && body.token_endpoint_auth_method !== "none") {
+      sendJson(res, 400, { error: "invalid_client_metadata" });
+      return;
+    }
     const registrationIndex = options.registrationRequests.length;
     const clientId = options.strictAuthorizationState
       ? `${DYNAMIC_CLIENT_ID}-${registrationIndex}`
@@ -1600,14 +1756,25 @@ async function handleAuthorizationCodeAuthServerRequest(
         : [];
       options.strictAuthorizationState.clients.set(clientId, { clientSecret, redirectUris });
     }
-    sendJson(res, 201, {
-      ...body,
-      client_id: clientId,
-      client_secret: clientSecret,
-      client_id_issued_at: 1,
-      client_secret_expires_at: 0,
-      token_endpoint_auth_method: "client_secret_basic",
-    });
+    sendJson(
+      res,
+      201,
+      options.publicClientOnly
+        ? {
+            ...body,
+            client_id: clientId,
+            client_id_issued_at: 1,
+            token_endpoint_auth_method: "none",
+          }
+        : {
+            ...body,
+            client_id: clientId,
+            client_secret: clientSecret,
+            client_id_issued_at: 1,
+            client_secret_expires_at: 0,
+            token_endpoint_auth_method: "client_secret_basic",
+          },
+    );
     return;
   }
 
@@ -1692,19 +1859,21 @@ async function handleAuthorizationCodeAuthServerRequest(
     const strictClient = strictAuthorization
       ? options.strictAuthorizationState?.clients.get(strictAuthorization.clientId)
       : undefined;
-    const hasValidClient = options.strictAuthorizationState
-      ? Boolean(
-          strictAuthorization &&
-          strictClient &&
-          clientCredentials?.clientId === strictAuthorization.clientId &&
-          clientCredentials.clientSecret === strictClient.clientSecret &&
-          body.get("redirect_uri") === strictAuthorization.redirectUri,
-        )
-      : isValidClientSecretBasic(
-          req.headers.authorization,
-          DYNAMIC_CLIENT_ID,
-          DYNAMIC_CLIENT_SECRET,
-        );
+    const hasValidClient = options.publicClientOnly
+      ? !req.headers.authorization && body.get("client_id") === DYNAMIC_CLIENT_ID
+      : options.strictAuthorizationState
+        ? Boolean(
+            strictAuthorization &&
+            strictClient &&
+            clientCredentials?.clientId === strictAuthorization.clientId &&
+            clientCredentials.clientSecret === strictClient.clientSecret &&
+            body.get("redirect_uri") === strictAuthorization.redirectUri,
+          )
+        : isValidClientSecretBasic(
+            req.headers.authorization,
+            DYNAMIC_CLIENT_ID,
+            DYNAMIC_CLIENT_SECRET,
+          );
     if (!hasValidClient) {
       sendJson(res, 400, { error: "invalid_grant" });
       return;

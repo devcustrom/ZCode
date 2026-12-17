@@ -58,6 +58,18 @@ ZCode 当前 MCP adapter 已支持 `stdio`、`http`、`sse` transport，但 HTTP
 - `clientName`: 可选，默认由 MCP server name 派生。
 - `redirectPath`: 可选，仅 `authorization_code` 使用；默认是 `/oauth/callback/mcp/<serverName>`，实际 redirect URI 使用本机随机 localhost 端口。
 
+### 公共客户端的 token_endpoint_auth_method
+
+`authorization_code` 的 `clientMetadata` 必须显式声明 `token_endpoint_auth_method`，不能省略：
+
+- 配置了 `clientSecret` 的 confidential client 使用 `client_secret_basic`。
+- 未配置 `clientSecret` 的 public client 使用 `none`，token exchange 只在表单里携带 `client_id`。
+
+RFC 7591 §2 规定省略该字段时默认按 `client_secret_basic` 处理。只接受公共客户端的授权服务器（例如 Kaiten）
+会把省略字段的注册请求直接拒绝为 `400 invalid_client_metadata`，授权 URL 永远不会生成。动态注册与后续
+authorize/token 请求必须使用同一份 client metadata；两阶段实现中的交互授权 provider 与旧 `oauth.ts`
+provider 都必须遵守该规则。
+
 ## 手动授权入口
 
 `authorization_code` OAuth 仍由 agent MCP adapter 持有 PKCE verifier、localhost callback server 和 token 持久化。UI 不持有 token，也不把 OAuth 状态下沉到 desktop main、relay 或 web remote 业务状态。
@@ -160,6 +172,7 @@ CLI adapter 与 desktop host process 会共同读写同一个 `credentials.json`
 自动化验证需要覆盖：
 
 - 配置 schema 接受 HTTP/SSE `oauth.authorization_code` 和 `oauth.client_credentials`，并拒绝缺少必要字段的配置。
+- 未配置 `clientSecret` 的 `authorization_code` client metadata 显式声明 `token_endpoint_auth_method: "none"`；只接受公共客户端的动态注册服务器不再以 `invalid_client_metadata` 拒绝；配置了 `clientSecret` 时仍声明 `client_secret_basic`。
 - ZCode Protocol DTO 在 session create/resume/mcp list 链路中保留 `oauth` 配置。
 - MCP adapter 对 HTTP/SSE transport 传入 `authProvider`，且静态 headers 仍保留。
 - MCP status snapshot 在 pending authorization_code OAuth 时返回 authorization URL，设置页展示手动打开按钮。

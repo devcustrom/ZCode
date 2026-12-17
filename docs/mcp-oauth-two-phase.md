@@ -288,6 +288,9 @@ tryAcquire(authz lease, attemptId)
       锁内重读：generation != G0（等待期间别人已完成）→ 放锁收工，回 Phase 1
       listen(0) 随机端口（放弃端口复用：listener 在连接期长期存活，复用必撞）
       interactive OAuthClientProvider（全新 state，scope = 编排层算好的 unionScope）
+        clientMetadata           无 clientSecret → token_endpoint_auth_method: "none"
+                                 有 clientSecret → "client_secret_basic"（RFC 7591 省略默认 confidential）
+                                 公共客户端省略会被 Kaiten 等授权服务器以 invalid_client_metadata 拒绝 DCR
         clientInformation()      静态配置 clientId → 返回；否则 undefined
                                  → SDK 必然用当前存活 listener 的 URL 重新 DCR
                                  → redirect_uri 失配从根上消除
@@ -557,6 +560,11 @@ PR3 必须在 PR2 之后：Phase 1 换纯 AuthProvider 后 SDK 不再自发交�
     进入 `failed/oauth_authorization_failed`，后续同配置连接可以重新尝试，不复用 rejected Promise。
 20. 单一 deadline：第一次调用、恢复等待和最终重试总耗时不超过 caller 预算；授权成功后原 tool call
     最多重试一次。
+21. 公共客户端 DCR：授权服务器只声明 `token_endpoint_auth_methods_supported: ["none"]`，且注册请求省略
+    该字段或声明其他值时返回 `400 invalid_client_metadata`；首次无凭据连接仍完成 DCR → 授权 → token
+    exchange，注册请求必须携带 `token_endpoint_auth_method: "none"`，公共客户端响应不返回
+    `client_secret`，token exchange 只以 `client_id` 标识客户端。配置 `clientSecret` 的 provider 仍声明
+    `client_secret_basic`。
 
 ## 9. 已知限制（本次不修）
 

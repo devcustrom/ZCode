@@ -170,7 +170,9 @@ class ZCodeMcpAuthorizationCodeProvider implements OAuthClientProvider {
       grant_types: ["authorization_code", "refresh_token"],
       redirect_uris: [this.redirectUrl],
       response_types: ["code"],
-      ...(this.config.clientSecret ? { token_endpoint_auth_method: "client_secret_basic" } : {}),
+      // 修复原因：RFC 7591 §2 规定省略 token_endpoint_auth_method 时按 client_secret_basic 处理，
+      // 只接受公共客户端的授权服务器（如 Kaiten）会以 invalid_client_metadata 拒绝注册。
+      token_endpoint_auth_method: this.config.clientSecret ? "client_secret_basic" : "none",
       ...(this.config.scope ? { scope: this.config.scope } : {}),
     };
   }
